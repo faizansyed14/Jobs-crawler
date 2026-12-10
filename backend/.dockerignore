@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+cookies/
+browser_profiles/
+crawler_state/
+exports/
+_debug_*.py
+_probe_*.py
+*.log

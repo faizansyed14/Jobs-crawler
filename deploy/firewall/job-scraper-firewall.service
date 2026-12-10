@@ -1,0 +1,13 @@
+[Unit]
+Description=Job Scraper Docker firewall rules (DOCKER-USER)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/job-scraper-firewall.sh
+
+[Install]
+WantedBy=docker.service

@@ -1,0 +1,3 @@
+# Secrets generated on the server — never commit
+certs/*
+!certs/.gitkeep

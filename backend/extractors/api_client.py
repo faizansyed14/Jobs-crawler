@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urlencode
 
 from config.portals import NaukrigulfConfig
 from config.settings import get_settings
 from core.session_manager import CookieJar
+from extractors.base import PortalBlocked
+from extractors.blocking import raise_if_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,7 @@ class NaukrigulfAPIClient:
     """Naukrigulf `/spapi/jobapi/search` client.
 
     1) curl_cffi HTTP/1.1 + warmup (fast path)
-    2) Real Chrome via nodriver XHR if curl times out / is reset
+    2) Real Chrome via nodriver XHR if curl fails (or gets one 403)
     """
 
     def __init__(self, config: NaukrigulfConfig | None = None) -> None:
@@ -63,7 +64,7 @@ class NaukrigulfAPIClient:
             "version": "v1",
         }
 
-    def warmup(self, location: str = "dubai") -> None:
+    def warmup(self, location: str = "uae") -> None:
         if self._warmed or self._curl_session is None:
             return
         warm_url = f"{self.config.base_url}/jobs-in-{location}"
@@ -77,17 +78,12 @@ class NaukrigulfAPIClient:
             self._warmed = False
 
     def search_jobs(
-        self,
-        *,
-        location: str,
-        freshness_days: int | None = None,
-        page: int = 1,
-        limit: int | None = None,
-        cluster_ind: str | None = None,
-        sort_by_date: bool = True,
+        self, *, location: str, page: int = 1, offset: int | None = None
     ) -> dict[str, Any]:
-        limit = limit or self.config.default_limit
-        offset = (page - 1) * limit
+        """config.page_size jobs for a Location from `offset`, newest first."""
+        limit = self.config.page_size
+        if offset is None:
+            offset = (page - 1) * limit
         params: dict[str, Any] = {
             "Experience": "",
             "Keywords": "",
@@ -96,7 +92,7 @@ class NaukrigulfAPIClient:
             "Location": location,
             "LocationAr": "",
             "Offset": offset,
-            "SortPreference": self.config.sort_preference_date if sort_by_date else "",
+            "SortPreference": self.config.sort_preference_date,
             "breadcrumb": 1,
             "clusterSelected": 1,
             "pageNo": page,
@@ -105,26 +101,36 @@ class NaukrigulfAPIClient:
             "showSponsoredJobs": "true",
             "topEmployer": "true",
         }
-        if freshness_days is not None:
-            params["Freshness"] = freshness_days
-        if cluster_ind:
-            params["ClusterInd"] = cluster_ind
-            params["xz"] = "1_2_5"
 
         api_url = f"{self.config.search_url}?{urlencode(params)}"
         referer = f"{self.config.base_url}/jobs-in-{location}"
 
         # Fast path
+        refused: PortalBlocked | None = None
         try:
             self.warmup(location=location)
             data = self._curl_get_json(api_url)
             self.last_method = "api"
             self._persist_cookies()
             return data
+        except PortalBlocked as blocked:
+            if blocked.retry_after is not None or "429" in blocked.reason:
+                raise  # rate limit is per IP - a browser would not help
+            # 403 may be just the HTTP client being recognised: try the real
+            # browser once; if that fails too, the portal is refusing us.
+            refused = blocked
+            logger.warning("%s: trying browser XHR once", blocked.reason)
         except Exception as curl_exc:  # noqa: BLE001
-            logger.warning("curl API failed (%s) — trying browser XHR", curl_exc)
+            logger.warning("curl API failed (%s): trying browser XHR", curl_exc)
 
-        data = self._browser_get_json(api_url=api_url, referer=referer)
+        try:
+            data = self._browser_get_json(api_url=api_url, referer=referer)
+        except Exception as browser_exc:  # noqa: BLE001
+            if refused is not None:
+                raise PortalBlocked(
+                    f"{refused.reason}, and the browser failed too ({browser_exc})"
+                ) from browser_exc
+            raise
         self.last_method = "browser"
         return data
 
@@ -133,12 +139,13 @@ class NaukrigulfAPIClient:
             raise RuntimeError("curl_cffi session not available")
 
         headers = self._headers()
-        headers["Referer"] = f"{self.config.base_url}/jobs-in-dubai"
+        headers["Referer"] = f"{self.config.base_url}/jobs-in-uae"
         last_error: Exception | None = None
 
         for attempt in range(2):
             try:
                 response = self._curl_session.get(url, headers=headers, timeout=20)
+                raise_if_blocked("Naukrigulf", response)
                 if response.status_code >= 400:
                     raise RuntimeError(
                         f"HTTP {response.status_code}: {response.text[:200]}"
@@ -147,6 +154,8 @@ class NaukrigulfAPIClient:
                 if isinstance(data, dict) and data.get("statusCode") == 400:
                     raise RuntimeError(data.get("message") or "API validation error")
                 return data
+            except PortalBlocked:
+                raise  # never retry a site that is refusing us
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 logger.warning("curl attempt %s failed: %s", attempt + 1, exc)
@@ -160,6 +169,8 @@ class NaukrigulfAPIClient:
     def _browser_get_json(self, *, api_url: str, referer: str) -> dict[str, Any]:
         from browsers.nodriver_fallback import nodriver_fetch_json
 
+        if "nodriver" not in self.settings.browser_fallback_list:
+            raise RuntimeError("Naukrigulf API blocked and browser fallback disabled")
         profile = str(Path(self.settings.browser_profile_dir) / "naukrigulf")
         Path(profile).mkdir(parents=True, exist_ok=True)
         payload = nodriver_fetch_json(

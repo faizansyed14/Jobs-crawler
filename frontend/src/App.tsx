@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   api,
   type CrawlProgress,
   type CrawlResult,
+  type ExportJob,
+  type GulfCountry,
   type IndustryMeta,
+  type JobFilterParams,
   type JobItem,
   type LocationMeta,
   type PacingMeta,
@@ -11,13 +14,46 @@ import {
 } from "./api";
 import { AnalyticsPanel } from "./components/AnalyticsPanel";
 import { AutoCrawlModal } from "./components/AutoCrawlModal";
+import { ScheduleCard } from "./components/ScheduleCard";
 import { CrawlControls } from "./components/CrawlControls";
 import { JobsPanel } from "./components/JobsPanel";
 import { LiveActivity } from "./components/LiveActivity";
 
 const PAGE_SIZE = 50;
 
-export default function App() {
+type NavKey = "crawl" | "jobs" | "analytics";
+
+const icon = (d: string) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={d} />
+  </svg>
+);
+
+const NAV_ITEMS: { key: NavKey; label: string; icon: ReactNode }[] = [
+  { key: "crawl", label: "Operations", icon: icon("M3 12h4l3-8 4 16 3-8h4") },
+  { key: "jobs", label: "Job inventory", icon: icon("M4 6h16M4 12h16M4 18h10") },
+  { key: "analytics", label: "Analytics", icon: icon("M4 20V10m6 10V4m6 16v-7m6 7H2") },
+];
+
+const PAGE_TITLES: Record<NavKey, { title: string; subtitle: string }> = {
+  crawl: {
+    title: "Operations",
+    subtitle: "Run crawls, watch progress live and manage the schedule.",
+  },
+  jobs: {
+    title: "Job inventory",
+    subtitle: "Every stored job, filterable by country, category and city.",
+  },
+  analytics: {
+    title: "Analytics",
+    subtitle: "Posting trends by day, week and month.",
+  },
+};
+
+type AppProps = { username: string; onSignOut: () => void };
+
+export default function App({ username, onSignOut }: AppProps) {
   const [portals, setPortals] = useState<PortalMeta[]>([]);
   const [portal, setPortal] = useState("naukrigulf");
   const [locations, setLocations] = useState<LocationMeta[]>([]);
@@ -34,13 +70,56 @@ export default function App() {
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [exportJob, setExportJob] = useState<ExportJob | null>(null);
+  const exportPollRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (exportPollRef.current) window.clearTimeout(exportPollRef.current);
+    },
+    []
+  );
+
+  /** Server builds the file in the background (any size), we poll, then download. */
+  async function startExport(format: "xlsx" | "csv") {
+    if (exportPollRef.current) window.clearTimeout(exportPollRef.current);
+    try {
+      let job = await api.createExport({ format, ...jobFilters });
+      setExportJob(job);
+      const poll = async () => {
+        try {
+          job = await api.getExport(job.id);
+          setExportJob(job);
+          if (job.status === "done") {
+            const a = document.createElement("a");
+            a.href = api.exportDownloadUrl(job);
+            a.download = job.file_name ?? "";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            exportPollRef.current = window.setTimeout(() => setExportJob(null), 8000);
+            return;
+          }
+          if (job.status === "failed") return;
+        } catch {
+          /* transient network error, keep polling */
+        }
+        exportPollRef.current = window.setTimeout(() => void poll(), 1000);
+      };
+      exportPollRef.current = window.setTimeout(() => void poll(), 600);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
   const [error, setError] = useState<string | null>(null);
   const [filterLocation, setFilterLocation] = useState("");
   const [filterPortal, setFilterPortal] = useState("all");
-  const [inventoryLocations, setInventoryLocations] = useState<LocationMeta[]>([]);
-  const [allLocations, setAllLocations] = useState<LocationMeta[]>([]);
+  // "gulf" = the six GCC countries; "" = any (incl. rows with no known country).
+  const [filterCountry, setFilterCountry] = useState("gulf");
+  const [filterSector, setFilterSector] = useState("");
+  const [gulf, setGulf] = useState<GulfCountry[]>([]);
   const [eta, setEta] = useState<number | null>(null);
-  const [nav, setNav] = useState<"crawl" | "jobs" | "analytics">("crawl");
+  const [nav, setNav] = useState<NavKey>("crawl");
   const [autoModalOpen, setAutoModalOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
@@ -58,7 +137,55 @@ export default function App() {
       .portals()
       .then(setPortals)
       .catch((err: Error) => setError(err.message));
+    void api
+      .gulf()
+      .then(setGulf)
+      .catch((err: Error) => setError(err.message));
   }, []);
+
+  /** Every Gulf city, plus one "city not given" entry per country (jobs whose
+   *  listing names only the country are stored under the country key). */
+  const gulfCities = useMemo<LocationMeta[]>(
+    () =>
+      gulf.flatMap((c) => [
+        ...c.cities.map((city) => ({
+          key: city.key,
+          label: `${city.label} (${c.label})`,
+          country: c.key,
+          api_value: city.key,
+          lat: city.lat,
+          lng: city.lng,
+        })),
+        {
+          key: c.key,
+          label: `${c.label} (city not given)`,
+          country: c.key,
+          api_value: c.key,
+          lat: c.lat,
+          lng: c.lng,
+        },
+      ]),
+    [gulf]
+  );
+
+  /** City filter options: the selected country's cities (all Gulf cities otherwise). */
+  const inventoryLocations = useMemo(
+    () =>
+      filterCountry && filterCountry !== "gulf"
+        ? gulfCities.filter((l) => l.country === filterCountry)
+        : gulfCities,
+    [gulfCities, filterCountry]
+  );
+
+  const jobFilters = useMemo<JobFilterParams>(
+    () => ({
+      portal: filterPortal === "all" ? undefined : filterPortal,
+      location: filterLocation || undefined,
+      country: filterCountry || undefined,
+      sector: filterSector || undefined,
+    }),
+    [filterPortal, filterLocation, filterCountry, filterSector]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -83,77 +210,15 @@ export default function App() {
   }, [portal]);
 
   useEffect(() => {
-    if (!portals.length) return;
-    let cancelled = false;
-    void Promise.all(portals.map((p) => api.locations(p.key)))
-      .then((lists) => {
-        if (cancelled) return;
-        const byKey = new Map<string, LocationMeta>();
-        for (const list of lists) {
-          for (const loc of list) {
-            if (!byKey.has(loc.key)) byKey.set(loc.key, loc);
-          }
-        }
-        setAllLocations([...byKey.values()]);
-      })
-      .catch(() => {
-        /* globe just shows fewer points — non-critical */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [portals]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setFilterLocation("");
-
-    async function loadInventoryLocations() {
-      try {
-        if (!filterPortal || filterPortal === "all") {
-          const keys =
-            portals.length > 0
-              ? portals.map((p) => p.key)
-              : ["naukrigulf", "gulftalent"];
-          const lists = await Promise.all(keys.map((key) => api.locations(key)));
-          if (cancelled) return;
-          const byKey = new Map<string, LocationMeta>();
-          for (const list of lists) {
-            for (const loc of list) {
-              if (!byKey.has(loc.key)) byKey.set(loc.key, loc);
-            }
-          }
-          setInventoryLocations(
-            [...byKey.values()].sort((a, b) => a.label.localeCompare(b.label))
-          );
-          return;
-        }
-        const locs = await api.locations(filterPortal);
-        if (!cancelled) setInventoryLocations(locs);
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      }
-    }
-
-    void loadInventoryLocations();
-    return () => {
-      cancelled = true;
-    };
-  }, [filterPortal, portals]);
+    setFilterLocation(""); // a city from another country would match nothing
+  }, [filterCountry]);
 
   const resetAndLoadJobs = useCallback(async () => {
     loadingRef.current = true;
     setLoadingMore(true);
     offsetRef.current = 0;
     try {
-      const data = await api.jobs({
-        portal: filterPortal === "all" ? undefined : filterPortal,
-        location: filterLocation || undefined,
-        limit: PAGE_SIZE,
-        offset: 0,
-      });
+      const data = await api.jobs({ ...jobFilters, limit: PAGE_SIZE, offset: 0 });
       setJobs(data.items);
       setTotal(data.total);
       setHasMore(data.has_more);
@@ -164,7 +229,7 @@ export default function App() {
       loadingRef.current = false;
       setLoadingMore(false);
     }
-  }, [filterLocation, filterPortal]);
+  }, [jobFilters]);
 
   useEffect(() => {
     hasMoreRef.current = hasMore;
@@ -176,8 +241,7 @@ export default function App() {
     setLoadingMore(true);
     try {
       const data = await api.jobs({
-        portal: filterPortal === "all" ? undefined : filterPortal,
-        location: filterLocation || undefined,
+        ...jobFilters,
         limit: PAGE_SIZE,
         offset: offsetRef.current,
       });
@@ -201,7 +265,7 @@ export default function App() {
       loadingRef.current = false;
       setLoadingMore(false);
     }
-  }, [filterLocation, filterPortal]);
+  }, [jobFilters]);
 
   useEffect(() => {
     void resetAndLoadJobs();
@@ -315,71 +379,61 @@ export default function App() {
     }
   }
 
-  const portalLabel = portals.find((p) => p.key === portal)?.label ?? portal;
 
   return (
     <div className="shell">
-      <div className="bg-layer" aria-hidden="true" />
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark">JS</span>
+          <span className="brand-mark">GJ</span>
           <div>
-            <strong>Job Scraper</strong>
-            <span>Gulf Job Crawler</span>
+            <strong>Gulf Jobs</strong>
+            <span>Job market intelligence</span>
           </div>
         </div>
-        <nav className="nav">
-          <button
-            type="button"
-            className={nav === "crawl" ? "nav-item active" : "nav-item"}
-            onClick={() => setNav("crawl")}
-          >
-            Operations
-          </button>
-          <button
-            type="button"
-            className={nav === "jobs" ? "nav-item active" : "nav-item"}
-            onClick={() => setNav("jobs")}
-          >
-            Inventory
-          </button>
-          <button
-            type="button"
-            className={nav === "analytics" ? "nav-item active" : "nav-item"}
-            onClick={() => setNav("analytics")}
-          >
-            Analytics
-          </button>
+        <nav className="nav" aria-label="Main">
+          <span className="nav-label">Workspace</span>
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={nav === item.key ? "nav-item active" : "nav-item"}
+              aria-current={nav === item.key ? "page" : undefined}
+              onClick={() => setNav(item.key)}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
         </nav>
         <div className="sidebar-foot">
-          <span className="muted">{portalLabel} · polite queue</span>
+          <strong>Naukrigulf, GulfTalent, Bayt</strong>
+          Six GCC countries, one request at a time
+        </div>
+        <div className="sidebar-user">
+            <span className="user-avatar" aria-hidden="true">
+              {username.slice(0, 1).toUpperCase()}
+            </span>
+            <span className="user-name" title={username}>{username}</span>
+            <button type="button" className="signout-btn" onClick={onSignOut}>
+              Sign out
+            </button>
         </div>
       </aside>
 
       <main className="main">
         <header className="topbar">
           <div>
-            <h1>
-              {nav === "crawl"
-                ? "Crawl operations"
-                : nav === "jobs"
-                ? "Job inventory"
-                : "Posting analytics"}
-            </h1>
-            <p className="muted">
-              {nav === "analytics"
-                ? "Daily, weekly, and monthly trends from stored job postings"
-                : `Multi-portal workspace · ${portalLabel} filters · live delays`}
-            </p>
+            <h1>{PAGE_TITLES[nav].title}</h1>
+            <p className="muted">{PAGE_TITLES[nav].subtitle}</p>
           </div>
           <div className="topbar-actions">
             {nav === "crawl" && !running && (
               <button
                 type="button"
-                className="btn primary glow"
+                className="btn primary"
                 onClick={() => setAutoModalOpen(true)}
               >
-                🌍 Auto Crawl — All Cities
+                New full crawl
               </button>
             )}
             {nav === "crawl" && running && (
@@ -389,12 +443,12 @@ export default function App() {
                 disabled={cancelling}
                 onClick={() => void cancelCrawl()}
               >
-                {cancelling ? "Cancelling…" : "✕ Cancel crawl"}
+                {cancelling ? "Cancelling..." : "Cancel crawl"}
               </button>
             )}
             <div className={`pulse ${running ? "on" : ""}`}>
               <span className="dot" />
-              {running ? "Active job" : "System idle"}
+              {running ? "Crawling" : "Idle"}
             </div>
           </div>
         </header>
@@ -414,8 +468,8 @@ export default function App() {
               running={running}
               progress={progress}
               result={result}
-              allLocations={allLocations}
             />
+            <ScheduleCard running={running} onError={setError} />
             <CrawlControls
               portals={portals}
               portal={portal}
@@ -447,18 +501,16 @@ export default function App() {
             filterPortal={filterPortal}
             locations={inventoryLocations}
             filterLocation={filterLocation}
+            countries={gulf}
+            filterCountry={filterCountry}
+            filterSector={filterSector}
             onFilterPortal={setFilterPortal}
             onFilterLocation={setFilterLocation}
+            onFilterCountry={setFilterCountry}
+            onFilterSector={setFilterSector}
             onLoadMore={loadMoreJobs}
-            onExport={() => {
-              window.open(
-                api.exportExcelUrl({
-                  portal: filterPortal === "all" ? undefined : filterPortal,
-                  location: filterLocation || undefined,
-                }),
-                "_blank"
-              );
-            }}
+            exportJob={exportJob}
+            onExport={(format) => void startExport(format)}
             onClear={() => {
               const scope =
                 filterPortal === "all"
@@ -487,7 +539,8 @@ export default function App() {
         ) : (
           <AnalyticsPanel
             portals={portals}
-            locations={inventoryLocations}
+            countries={gulf}
+            locations={gulfCities}
             refreshKey={analyticsRefreshKey}
           />
         )}

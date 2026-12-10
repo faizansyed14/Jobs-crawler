@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 # Verified against live robots / known public listing paths.
-# Live robots fetch often hangs behind CDN — use static allowlists per portal.
+# Live robots fetch often hangs behind CDN - use static allowlists per portal.
 _DEFAULT_ALLOWED = (
     "/spapi/jobapi/",
     "/jobs-in-",
@@ -20,13 +20,6 @@ _PORTAL_ALLOWED: dict[str, tuple[str, ...]] = {
     "gulftalent": (
         "/api/jobs/",
         "/jobs",
-        "/dubai/",
-        "/abu-dhabi/",
-        "/riyadh/",
-        "/doha/",
-        "/uae/",
-        "/saudi-arabia/",
-        "/qatar/",
     ),
     "bayt": (
         "/en/uae/jobs/",
@@ -35,8 +28,6 @@ _PORTAL_ALLOWED: dict[str, tuple[str, ...]] = {
         "/en/kuwait/jobs/",
         "/en/bahrain/jobs/",
         "/en/oman/jobs/",
-        "/en/egypt/jobs/",
-        "/en/jordan/jobs/",
     ),
 }
 

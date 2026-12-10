@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from html import unescape
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
@@ -10,13 +11,21 @@ from config.portals import BaytConfig, LocationDef
 from config.settings import get_settings
 from core.html_totals import largest_jobs_found_count
 from core.session_manager import CookieJar
+from extractors.base import PortalBlocked
+from extractors.blocking import looks_like_challenge, raise_if_blocked
 
 logger = logging.getLogger(__name__)
 
 _LI_RE = re.compile(
-    r'<li[^>]*data-job-id="(?P<id>\d+)"[^>]*>(?P<body>.*?)</li>',
+    r'<li(?P<attrs>[^>]*?)data-job-id="(?P<id>\d+)"(?P<attrs2>[^>]*)>(?P<body>.*?)</li>',
     flags=re.I | re.S,
 )
+# Promoted / featured / sponsored cards (pinned to the top of many pages).
+_PROMO_RE = re.compile(
+    r'(?:class|data-[\w-]+)="[^"]*\b(?:featured|premium|sponsored|promoted|highlighted)\b[^"]*"',
+    flags=re.I,
+)
+
 _TITLE_RE = re.compile(
     r'<a[^>]*data-js-aid="jobID"[^>]*href="(?P<href>[^"]+)"[^>]*'
     r'(?:title="(?P<title_attr>[^"]*)")?[^>]*>\s*(?P<title>[^<]+)\s*</a>',
@@ -54,7 +63,12 @@ _TOTAL_RE = re.compile(
 
 
 class BaytClient:
-    """Bayt listing client — curl first, headed Chrome on Cloudflare 403."""
+    """Bayt listing client.
+
+    BAYT_TRANSPORT=browser (default): every page through real Chrome, no curl.
+    BAYT_TRANSPORT=auto: curl until the first Cloudflare block, then Chrome for
+    the rest of this crawl (never keeps hitting Cloudflare with curl).
+    """
 
     def __init__(self, config: BaytConfig | None = None) -> None:
         self.config = config or BaytConfig()
@@ -63,9 +77,15 @@ class BaytClient:
         self._curl_session = None
         self._browser_session = None  # lazy NodriverSession, reused across calls
         self.last_method = "browser"
+        mode = (self.settings.bayt_transport or "browser").strip().lower()
+        # Once True, curl is never tried again by this client.
+        self._browser_only = mode != "auto"
         self._init_transport()
 
     def _init_transport(self) -> None:
+        if self._browser_only:
+            logger.info("Bayt transport: real Chrome only (BAYT_TRANSPORT=browser)")
+            return
         try:
             from curl_cffi import CurlHttpVersion
             from curl_cffi import requests as curl_requests
@@ -103,16 +123,7 @@ class BaytClient:
             location=location, industry_key=industry_key, page=max(1, page - 1)
         )
 
-        html: str | None = None
-        try:
-            html = self._curl_get_html(url, referer=referer)
-            if self._looks_blocked(html):
-                raise RuntimeError("Cloudflare / challenge page from curl")
-            self.last_method = "curl"
-        except Exception as curl_exc:  # noqa: BLE001
-            logger.warning("Bayt curl blocked/failed (%s) — browser fallback", curl_exc)
-            html = self._browser_get_html(url)
-            self.last_method = "browser"
+        html = self._fetch_html(url, referer=referer)
 
         if not html:
             raise RuntimeError(f"Bayt listing fetch returned empty HTML for {url}")
@@ -132,6 +143,10 @@ class BaytClient:
         for m in _LI_RE.finditer(html):
             parsed = self._parse_card(m.group("id"), m.group("body"))
             if parsed:
+                card_head = (m.group("attrs") or "") + (m.group("attrs2") or "")
+                parsed["promoted"] = bool(
+                    _PROMO_RE.search(card_head) or _PROMO_RE.search(m.group("body") or "")
+                )
                 rows.append(parsed)
         return rows
 
@@ -190,42 +205,88 @@ class BaytClient:
             return True
         return False
 
+    def _fetch_html(self, url: str, *, referer: str) -> str:
+        if not self._browser_only:
+            try:
+                html = self._curl_get_html(url, referer=referer)
+                if self._looks_blocked(html):
+                    raise RuntimeError("Cloudflare / challenge page from curl")
+                self.last_method = "curl"
+                self._persist_cookies()
+                return html
+            except PortalBlocked:
+                raise  # 429: the rate limit is per IP - Chrome would not help
+            except Exception as curl_exc:  # noqa: BLE001
+                self._browser_only = True
+                logger.warning(
+                    "Bayt curl blocked/failed (%s): using Chrome for the rest of this crawl",
+                    curl_exc,
+                )
+        html = self._browser_get_html(url)
+        self.last_method = "browser"
+        return html
+
     def _curl_get_html(self, url: str, *, referer: str) -> str:
         if self._curl_session is None:
             raise RuntimeError("curl_cffi session not available")
         response = self._curl_session.get(
             url, headers=self._headers(referer=referer), timeout=35
         )
+        if response.status_code == 429:
+            raise_if_blocked("Bayt", response)
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}")
         return response.text or ""
 
     def _browser_get_html(self, url: str) -> str:
+        """Try each configured browser fallback (BROWSER_FALLBACKS), in order.
+
+        Every attempt is time-limited, so a CAPTCHA / Cloudflare wall that never
+        clears ends in a RuntimeError - the page counts as failed, the unit is
+        skipped after a few failures, and the crawl moves on.
+        """
+        from browsers.camoufox_fallback import camoufox_fetch
         from browsers.nodriver_fallback import NodriverSession
         from browsers.seleniumbase_fallback import seleniumbase_fetch
 
-        # One Chrome instance reused for every fallback fetch in this crawl
-        # (categories, pages, job-detail lookups) instead of relaunching per
-        # request — same result, far fewer visible browser windows.
-        if self._browser_session is None:
-            self._browser_session = NodriverSession(guest=True)
-        html = self._browser_session.fetch(url, wait_css="data-job-id", sleep=8)
-        if html and not self._looks_blocked(html):
-            return html
-
-        logger.warning("nodriver guest failed/blocked — trying SeleniumBase UC")
-        html = seleniumbase_fetch(url, guest=True)
-        if not html:
-            raise RuntimeError(
-                "Browser fallback returned no HTML "
-                "(guest Chrome / SeleniumBase both failed)"
-            )
-        if self._looks_blocked(html):
-            raise RuntimeError(
-                "Bayt still blocked after browser fetch (Cloudflare challenge?). "
-                "Retry; if a CF checkbox appears, complete it once."
-            )
-        return html
+        fallbacks = self.settings.browser_fallback_list
+        if not fallbacks:
+            raise RuntimeError("Bayt blocked and browser fallback is disabled")
+        tried: list[str] = []
+        walled = False
+        for name in fallbacks:
+            html: str | None = None
+            if name == "nodriver":
+                # One Chrome reused for every fallback fetch in this crawl.
+                if self._browser_session is None:
+                    if self.settings.bayt_persistent_profile:
+                        self._browser_session = NodriverSession(
+                            profile_dir=Path(self.settings.browser_profile_dir) / "bayt"
+                        )
+                    else:
+                        self._browser_session = NodriverSession(guest=True)
+                html = self._browser_session.fetch(url, wait_css="data-job-id", sleep=8)
+            elif name == "seleniumbase":
+                html = seleniumbase_fetch(url, guest=True)
+            elif name == "camoufox":
+                html = camoufox_fetch(url)
+            else:
+                logger.warning("Unknown browser fallback %r: ignored", name)
+                continue
+            if html and not self._looks_blocked(html):
+                return html
+            if html and looks_like_challenge(html):
+                walled = True
+            tried.append(f"{name}:{'blocked' if html else 'no html/timeout'}")
+            logger.warning("Bayt %s fallback failed (%s)", name, tried[-1])
+        msg = (
+            "Bayt still blocked after browser fallbacks "
+            f"({', '.join(tried)}): CAPTCHA/Cloudflare; skipping"
+        )
+        if walled:
+            # Real Chrome got a challenge page: the IP itself is being refused.
+            raise PortalBlocked(msg)
+        raise RuntimeError(msg)  # crash / timeout - normal failure rules
 
     def _persist_cookies(self) -> None:
         if self._curl_session is None:
@@ -243,20 +304,8 @@ class BaytClient:
             self.cookies.update(jar)
 
     def fetch_job_detail_html(self, url: str) -> str:
-        """Job detail page — used to read exact PostedDate when listing is vague."""
-        referer = self.config.base_url
-        try:
-            html = self._curl_get_html(url, referer=referer)
-            if self._looks_blocked(html):
-                raise RuntimeError("Cloudflare / challenge on Bayt job detail")
-            self.last_method = "curl"
-            self._persist_cookies()
-            return html
-        except Exception as curl_exc:  # noqa: BLE001
-            logger.info("Bayt detail curl failed (%s) — browser fallback", curl_exc)
-            html = self._browser_get_html(url)
-            self.last_method = "browser"
-            return html
+        """Job detail page - used to read exact PostedDate when listing is vague."""
+        return self._fetch_html(url, referer=self.config.base_url)
 
     def close(self) -> None:
         if self._curl_session is not None:

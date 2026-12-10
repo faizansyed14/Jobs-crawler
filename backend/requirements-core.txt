@@ -1,0 +1,16 @@
+# Core runtime (API image + worker image)
+curl-cffi>=0.7.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+
+# Database
+psycopg2-binary>=2.9.9
+SQLAlchemy>=2.0.0
+
+# Utilities
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+openpyxl>=3.1.0
+lxml>=5.0.0  # ~3x faster streaming xlsx writes in openpyxl
+tzdata>=2024.1  # timezone names (SCHEDULE_TIMEZONE) on Windows / slim images

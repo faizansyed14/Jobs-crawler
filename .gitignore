@@ -5,6 +5,7 @@
 **/.env
 **/.env.*
 !**/.env.example
+!.env.docker.example
 
 # Python
 .venv/
@@ -35,6 +36,7 @@ backend/*.sqlite3
 **/cookies/
 **/browser_profiles/
 crawler_state/
+exports/
 
 # Debug / local scratch
 backend/_debug_*.py

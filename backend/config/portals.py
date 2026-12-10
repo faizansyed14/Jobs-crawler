@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -45,16 +45,6 @@ class _PortalMixin:
             out.append(self.locations[key])
         return out
 
-    def resolve_industry(self, key: str | None) -> IndustryDef | None:
-        if not key:
-            return None
-        normalized = _normalize_industry_key(key)
-        normalized = self.industry_aliases.get(normalized, normalized)
-        if normalized not in self.industries:
-            known = ", ".join(sorted(self.industries))
-            raise ValueError(f"Unknown industry {key!r}. Known: {known}")
-        return self.industries[normalized]
-
     def resolve_industry_keys(
         self,
         *,
@@ -81,70 +71,54 @@ class _PortalMixin:
         return out
 
 
+ALL_CATEGORIES = "all"
+
+# Portals read through their JSON API: one pass returns every category, so the
+# crawl is per Gulf country (Naukrigulf) or one feed (GulfTalent), not per
+# city × industry. Bayt has no API and is still read page by page.
+API_FEED = "api_feed"
+PAGES = "pages"
+
+
+def _all_categories() -> dict[str, IndustryDef]:
+    return {ALL_CATEGORIES: IndustryDef(label="All categories (ICT + non-ICT)", cluster_ind="")}
+
+
+def _gulf_country_locations() -> dict[str, LocationDef]:
+    from core.gulf import GULF_COUNTRIES
+
+    return {
+        c.key: LocationDef(c.key, f"All {c.label}", c.key, c.label, c.lat, c.lng)
+        for c in GULF_COUNTRIES.values()
+    }
+
+
 @dataclass
 class NaukrigulfConfig(_PortalMixin):
+    """Naukrigulf search API, one Gulf country at a time, newest first.
+
+    Live-checked limits: at most 50 jobs per request, offset below 45,000.
+    `Location=<country>` works (uae, saudi-arabia, …). Industry filters only
+    cover part of the jobs, so the crawl does not split by industry.
+    """
+
     name: str = "naukrigulf"
+    mode: str = API_FEED
     base_url: str = "https://www.naukrigulf.com"
     robots_url: str = "https://www.naukrigulf.com/robots.txt"
     search_path: str = "/spapi/jobapi/search"
     app_id: str = "205"
     system_id: str = "2323"
-    default_limit: int = 30
-    # None = no freshness restriction (all matching jobs, not just recent ones).
-    default_freshness: int | None = None
+    page_size: int = 50
+    # Each page starts 5 jobs before the previous one ended: a job that
+    # expires mid-read shifts the feed, and the overlap keeps the job at the
+    # page boundary from being skipped. Repeats are skipped by the extractor.
+    page_overlap: int = 5
+    max_offset: int = 45_000
     sort_preference_date: str = "1"
-    industry_aliases: dict[str, str] = field(
-        default_factory=lambda: {
-            "information_technology": "it",
-            "tech": "it",
-            "banking_and_finance": "banking",
-            "realestate": "real_estate",
-        }
-    )
-    industries: dict[str, IndustryDef] = field(
-        default_factory=lambda: {
-            "it": IndustryDef(label="IT", cluster_ind="25"),
-            "hospitality": IndustryDef(label="Hospitality", cluster_ind="20"),
-            "construction": IndustryDef(label="Construction", cluster_ind="10"),
-            "medical": IndustryDef(label="Medical", cluster_ind="30"),
-            "recruitment": IndustryDef(label="Recruitment", cluster_ind="42"),
-            "real_estate": IndustryDef(label="Real Estate", cluster_ind="41"),
-            "banking": IndustryDef(label="Banking and Finance", cluster_ind="7"),
-            "retail": IndustryDef(label="Retail", cluster_ind="43"),
-        }
-    )
-    locations: dict[str, LocationDef] = field(
-        default_factory=lambda: {
-            "dubai": LocationDef("dubai", "Dubai", "dubai", "UAE", 25.2048, 55.2708),
-            "abu-dhabi": LocationDef(
-                "abu-dhabi", "Abu Dhabi", "abu-dhabi", "UAE", 24.4539, 54.3773
-            ),
-            "sharjah": LocationDef(
-                "sharjah", "Sharjah", "sharjah", "UAE", 25.3463, 55.4209
-            ),
-            "riyadh": LocationDef(
-                "riyadh", "Riyadh", "riyadh", "Saudi Arabia", 24.7136, 46.6753
-            ),
-            "jeddah": LocationDef(
-                "jeddah", "Jeddah", "jeddah", "Saudi Arabia", 21.4858, 39.1925
-            ),
-            "dammam": LocationDef(
-                "dammam", "Dammam", "dammam", "Saudi Arabia", 26.4207, 50.0888
-            ),
-            "qatar": LocationDef("qatar", "Qatar", "qatar", "Qatar", 25.2854, 51.5310),
-            "doha": LocationDef("doha", "Doha", "doha", "Qatar", 25.2854, 51.5310),
-            "kuwait": LocationDef(
-                "kuwait", "Kuwait", "kuwait", "Kuwait", 29.3759, 47.9774
-            ),
-            "bahrain": LocationDef(
-                "bahrain", "Bahrain", "bahrain", "Bahrain", 26.2285, 50.5860
-            ),
-            "oman": LocationDef("oman", "Oman", "oman", "Oman", 23.5859, 58.4059),
-            "muscat": LocationDef(
-                "muscat", "Muscat", "muscat", "Oman", 23.5859, 58.4059
-            ),
-        }
-    )
+    industries: dict[str, IndustryDef] = field(default_factory=_all_categories)
+    # key = core.gulf country key; api_value = the API's Location value
+    locations: dict[str, LocationDef] = field(default_factory=_gulf_country_locations)
 
     @property
     def search_url(self) -> str:
@@ -153,198 +127,26 @@ class NaukrigulfConfig(_PortalMixin):
 
 @dataclass
 class GulfTalentConfig(_PortalMixin):
-    """GulfTalent — HTML listing pages (category/industry) with table + JSON-LD.
+    """GulfTalent jobs API: the whole job feed, read in big pages.
 
-    Live check: `/api/jobs/search` ignores category/industry/location query params.
-    Filtered results come from SSR pages, e.g.:
-      /jobs/category/software[/N]
-      /uae/jobs/category/software[/N]
-      /jobs/industry/it[/N]
-      /dubai/jobs[/N]
+    `/api/jobs/search?limit=N&offset=M` returns every live job with city,
+    country, industry and job category (live-checked: 1,000 per request works;
+    filters are ignored, so non-Gulf jobs are dropped after reading). The feed
+    is not sorted newest-first, so every crawl reads it to the end.
     """
 
     name: str = "gulftalent"
+    mode: str = API_FEED
     base_url: str = "https://www.gulftalent.com"
     robots_url: str = "https://www.gulftalent.com/robots.txt"
-    search_path: str = "/api/jobs/search"  # unfiltered feed only; not used for crawl
-    default_limit: int = 25
-    # country display name -> URL path segment
-    country_slugs: dict[str, str] = field(
-        default_factory=lambda: {
-            "UAE": "uae",
-            "Saudi Arabia": "saudi-arabia",
-            "Qatar": "qatar",
-            "Kuwait": "kuwait",
-            "Bahrain": "bahrain",
-            "Oman": "oman",
-            "Egypt": "egypt",
-            "Jordan": "jordan",
-        }
-    )
-    # industry key -> (listing_kind, listing_slug) for HTML paths
-    # Source of truth: https://www.gulftalent.com/jobs/industry (live Aug 2026)
-    industry_paths: dict[str, tuple[str, str]] = field(
-        default_factory=lambda: {
-            # IT roles: Software category is the densest tech listing; industry/it
-            # also exists but overlaps — keep category/software for the "it" key.
-            "it": ("category", "software"),
-            "accountancy": ("industry", "accountancy"),
-            "automotive": ("industry", "automotive"),
-            "aviation": ("industry", "aviation"),
-            "banking": ("industry", "banking"),
-            "construction": ("industry", "construction"),
-            "consulting": ("industry", "consulting"),
-            "cosmetics": ("industry", "cosmetics"),
-            "cyber_network_security": ("industry", "cyber-network-security"),
-            "education": ("industry", "education"),
-            "engineering": ("industry", "engineering"),
-            "facilities_management": ("industry", "facilities-management"),
-            "textiles_apparel_fashion": ("industry", "textiles-apparel-fashion"),
-            "finance": ("industry", "finance"),
-            "fmcg": ("industry", "fmcg"),
-            "general_trading": ("industry", "general-trading"),
-            "government": ("industry", "government"),
-            "healthcare": ("industry", "healthcare"),
-            "hospitality": ("industry", "hospitality"),
-            "hr": ("industry", "hr"),
-            "insurance": ("industry", "insurance"),
-            "it_hardware_networking": ("industry", "it-hardware-networking"),
-            "law": ("industry", "law"),
-            "logistics": ("industry", "logistics"),
-            "manufacturing": ("industry", "manufacturing"),
-            "marketing": ("industry", "marketing"),
-            "media": ("industry", "media"),
-            "mining_quarrying": ("industry", "mining-quarrying"),
-            "non_profit": ("industry", "non-profit"),
-            "oil_gas": ("industry", "oil-gas"),
-            "professional_services": ("industry", "professional-services"),
-            "publishing": ("industry", "publishing"),
-            "real_estate": ("industry", "real-estate"),
-            "restaurants_catering": ("industry", "restaurants-catering-food-services"),
-            "retail": ("industry", "retail"),
-            "security": ("industry", "security"),
-            "shipping": ("industry", "shipping"),
-            "telecom": ("industry", "telecom"),
-            "utilities": ("industry", "utilities"),
-        }
-    )
-    industry_aliases: dict[str, str] = field(
-        default_factory=lambda: {
-            "information_technology": "it",
-            "tech": "it",
-            "software": "it",
-            "oil_and_gas": "oil_gas",
-            "realestate": "real_estate",
-            "property": "real_estate",
-            "cyber_security": "cyber_network_security",
-            "fashion": "textiles_apparel_fashion",
-            "legal": "law",
-            "ngo": "non_profit",
-            "catering": "restaurants_catering",
-            "telecommunications": "telecom",
-        }
-    )
-    industries: dict[str, IndustryDef] = field(
-        default_factory=lambda: {
-            "it": IndustryDef(label="IT / Software", cluster_ind="software"),
-            "accountancy": IndustryDef(label="Accountancy", cluster_ind="accountancy"),
-            "automotive": IndustryDef(label="Automotive", cluster_ind="automotive"),
-            "aviation": IndustryDef(label="Aviation", cluster_ind="aviation"),
-            "banking": IndustryDef(label="Banking", cluster_ind="banking"),
-            "construction": IndustryDef(label="Construction", cluster_ind="construction"),
-            "consulting": IndustryDef(label="Consulting", cluster_ind="consulting"),
-            "cosmetics": IndustryDef(label="Cosmetics", cluster_ind="cosmetics"),
-            "cyber_network_security": IndustryDef(
-                label="Cyber / Network Security", cluster_ind="cyber-network-security"
-            ),
-            "education": IndustryDef(label="Education", cluster_ind="education"),
-            "engineering": IndustryDef(label="Engineering", cluster_ind="engineering"),
-            "facilities_management": IndustryDef(
-                label="Facilities Management", cluster_ind="facilities-management"
-            ),
-            "textiles_apparel_fashion": IndustryDef(
-                label="Textiles / Apparel / Fashion",
-                cluster_ind="textiles-apparel-fashion",
-            ),
-            "finance": IndustryDef(label="Finance", cluster_ind="finance"),
-            "fmcg": IndustryDef(label="FMCG", cluster_ind="fmcg"),
-            "general_trading": IndustryDef(
-                label="General Trading", cluster_ind="general-trading"
-            ),
-            "government": IndustryDef(label="Government", cluster_ind="government"),
-            "healthcare": IndustryDef(label="Healthcare", cluster_ind="healthcare"),
-            "hospitality": IndustryDef(label="Hospitality", cluster_ind="hospitality"),
-            "hr": IndustryDef(label="HR", cluster_ind="hr"),
-            "insurance": IndustryDef(label="Insurance", cluster_ind="insurance"),
-            "it_hardware_networking": IndustryDef(
-                label="IT Hardware / Networking",
-                cluster_ind="it-hardware-networking",
-            ),
-            "law": IndustryDef(label="Law", cluster_ind="law"),
-            "logistics": IndustryDef(label="Logistics", cluster_ind="logistics"),
-            "manufacturing": IndustryDef(
-                label="Manufacturing", cluster_ind="manufacturing"
-            ),
-            "marketing": IndustryDef(label="Marketing", cluster_ind="marketing"),
-            "media": IndustryDef(label="Media", cluster_ind="media"),
-            "mining_quarrying": IndustryDef(
-                label="Mining / Quarrying", cluster_ind="mining-quarrying"
-            ),
-            "non_profit": IndustryDef(label="Non-Profit", cluster_ind="non-profit"),
-            "oil_gas": IndustryDef(label="Oil & Gas", cluster_ind="oil-gas"),
-            "professional_services": IndustryDef(
-                label="Professional Services", cluster_ind="professional-services"
-            ),
-            "publishing": IndustryDef(label="Publishing", cluster_ind="publishing"),
-            "real_estate": IndustryDef(label="Real Estate", cluster_ind="real-estate"),
-            "restaurants_catering": IndustryDef(
-                label="Restaurants / Catering",
-                cluster_ind="restaurants-catering-food-services",
-            ),
-            "retail": IndustryDef(label="Retail", cluster_ind="retail"),
-            "security": IndustryDef(label="Security", cluster_ind="security"),
-            "shipping": IndustryDef(label="Shipping", cluster_ind="shipping"),
-            "telecom": IndustryDef(label="Telecom", cluster_ind="telecom"),
-            "utilities": IndustryDef(label="Utilities", cluster_ind="utilities"),
-        }
-    )
+    search_path: str = "/api/jobs/search"
+    warmup_path: str = "/jobs"
+    page_size: int = 500
+    page_overlap: int = 25  # see NaukrigulfConfig.page_overlap
+    industries: dict[str, IndustryDef] = field(default_factory=_all_categories)
     locations: dict[str, LocationDef] = field(
         default_factory=lambda: {
-            "dubai": LocationDef("dubai", "Dubai", "dubai", "UAE", 25.2048, 55.2708),
-            "abu-dhabi": LocationDef(
-                "abu-dhabi", "Abu Dhabi", "abu-dhabi", "UAE", 24.4539, 54.3773
-            ),
-            "sharjah": LocationDef(
-                "sharjah", "Sharjah", "sharjah", "UAE", 25.3463, 55.4209
-            ),
-            "ras-al-khaimah": LocationDef(
-                "ras-al-khaimah",
-                "Ras Al Khaimah",
-                "ras-al-khaimah",
-                "UAE",
-                25.7895,
-                55.9432,
-            ),
-            "riyadh": LocationDef(
-                "riyadh", "Riyadh", "riyadh", "Saudi Arabia", 24.7136, 46.6753
-            ),
-            "jeddah": LocationDef(
-                "jeddah", "Jeddah", "jeddah", "Saudi Arabia", 21.4858, 39.1925
-            ),
-            "doha": LocationDef("doha", "Doha", "doha", "Qatar", 25.2854, 51.5310),
-            "kuwait": LocationDef(
-                "kuwait", "Kuwait", "kuwait", "Kuwait", 29.3759, 47.9774
-            ),
-            "manama": LocationDef(
-                "manama", "Manama", "manama", "Bahrain", 26.2285, 50.5860
-            ),
-            "muscat": LocationDef(
-                "muscat", "Muscat", "muscat", "Oman", 23.5859, 58.4059
-            ),
-            "cairo": LocationDef("cairo", "Cairo", "cairo", "Egypt", 30.0444, 31.2357),
-            "amman": LocationDef(
-                "amman", "Amman", "amman", "Jordan", 31.9454, 35.9284
-            ),
+            "gulf": LocationDef("gulf", "All Gulf countries", "gulf", "Gulf", 25.0, 51.5)
         }
     )
 
@@ -352,48 +154,13 @@ class GulfTalentConfig(_PortalMixin):
     def search_url(self) -> str:
         return f"{self.base_url}{self.search_path}"
 
-    def country_slug(self, location: LocationDef) -> str:
-        slug = self.country_slugs.get(location.country)
-        if not slug:
-            raise ValueError(f"No GulfTalent country slug for {location.country!r}")
-        return slug
-
-    def listing_path(
-        self,
-        *,
-        location: LocationDef,
-        industry_key: str | None,
-        page: int = 1,
-    ) -> str:
-        """Build listing path. Page 1 has no trailing /N; page>=2 uses /N."""
-        if industry_key:
-            kind_slug = self.industry_paths.get(industry_key)
-            if not kind_slug:
-                raise ValueError(f"No GulfTalent listing path for industry {industry_key!r}")
-            kind, slug = kind_slug
-            country = self.country_slug(location)
-            base = f"/{country}/jobs/{kind}/{slug}"
-        else:
-            base = f"/{location.api_value}/jobs"
-        if page <= 1:
-            return base
-        return f"{base}/{page}"
-
-    def listing_url(
-        self,
-        *,
-        location: LocationDef,
-        industry_key: str | None,
-        page: int = 1,
-    ) -> str:
-        return f"{self.base_url}{self.listing_path(location=location, industry_key=industry_key, page=page)}"
-
 
 @dataclass
 class BaytConfig(_PortalMixin):
-    """Bayt.com — Cloudflare-protected SSR listing pages.
+    """Bayt.com - Cloudflare-protected server-rendered pages, 30 jobs each.
 
-    curl_cffi alone gets CF 403. Transport: try curl, then headed Chrome (nodriver).
+    No JSON API and no page-size setting (live-checked), so it is read page by
+    page through real Chrome (BAYT_TRANSPORT), per city × category.
 
     Robots-safe SEO URLs only (no /en/jobs/?, no filters[, no options[):
       /en/{country}/jobs/jobs-in-{city}/?page=N
@@ -401,10 +168,10 @@ class BaytConfig(_PortalMixin):
     """
 
     name: str = "bayt"
+    mode: str = PAGES
     base_url: str = "https://www.bayt.com"
     robots_url: str = "https://www.bayt.com/robots.txt"
     locale: str = "en"
-    default_limit: int = 20
     country_slugs: dict[str, str] = field(
         default_factory=lambda: {
             "UAE": "uae",
@@ -413,8 +180,6 @@ class BaytConfig(_PortalMixin):
             "Kuwait": "kuwait",
             "Bahrain": "bahrain",
             "Oman": "oman",
-            "Egypt": "egypt",
-            "Jordan": "jordan",
         }
     )
     # industry key -> SEO slug segment before "-jobs-in-{city}"
@@ -620,10 +385,6 @@ class BaytConfig(_PortalMixin):
             "muscat": LocationDef(
                 "muscat", "Muscat", "muscat", "Oman", 23.5859, 58.4059
             ),
-            "cairo": LocationDef("cairo", "Cairo", "cairo", "Egypt", 30.0444, 31.2357),
-            "amman": LocationDef(
-                "amman", "Amman", "amman", "Jordan", 31.9454, 35.9284
-            ),
         }
     )
 
@@ -667,16 +428,6 @@ class BaytConfig(_PortalMixin):
         return f"{self.base_url}{self.listing_path(location=location, industry_key=industry_key, page=page)}"
 
 
-class PortalConfig(Protocol):
-    name: str
-    locations: dict[str, LocationDef]
-    industries: dict[str, IndustryDef]
-
-    def resolve_locations(self, keys: list[str]) -> list[LocationDef]: ...
-
-    def resolve_industry(self, key: str | None) -> IndustryDef | None: ...
-
-
 PORTALS: dict[str, Any] = {
     "naukrigulf": NaukrigulfConfig(),
     "gulftalent": GulfTalentConfig(),
@@ -692,7 +443,7 @@ PORTAL_LABELS: dict[str, str] = {
 
 def list_portals() -> list[dict[str, str]]:
     return [
-        {"key": key, "label": PORTAL_LABELS.get(key, key)}
+        {"key": key, "label": PORTAL_LABELS.get(key, key), "mode": PORTALS[key].mode}
         for key in sorted(PORTALS)
     ]
 
@@ -710,3 +461,25 @@ def get_portal_config(name: str) -> Any:
     if key not in PORTALS:
         raise ValueError(f"Unknown portal {name!r}. Known: {', '.join(sorted(PORTALS))}")
     return PORTALS[key]
+
+
+def feed_locations(portal: str, locations: list[str]) -> list[str]:
+    """API-feed portals read whole countries, not cities: map a selection of
+    cities / countries onto their feeds. Naukrigulf → the country of each
+    selected city or country ("gulf" or nothing = all six); GulfTalent → its
+    single Gulf feed. Bayt (page mode) → the selected cities it knows."""
+    from core.gulf import search_location_country
+
+    cfg = get_portal_config(portal)
+    norm = [_normalize_location_key(x) for x in locations]
+    if cfg.mode != API_FEED:
+        return [k for k in norm if k in cfg.locations]
+    keys = list(cfg.locations)
+    if len(keys) == 1 or not norm or "gulf" in norm:
+        return keys
+    out: list[str] = []
+    for loc in norm:
+        country = loc if loc in cfg.locations else search_location_country(loc)
+        if country in cfg.locations and country not in out:
+            out.append(country)
+    return out

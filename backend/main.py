@@ -22,7 +22,7 @@ def _configure_logging(level: str) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gulf-crawler",
-        description="Job Scraper — multi-portal Gulf job crawler",
+        description="Job Scraper: multi-portal Gulf job crawler",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -31,16 +31,31 @@ def build_parser() -> argparse.ArgumentParser:
     crawl.add_argument(
         "--locations",
         required=True,
-        help="Comma-separated location keys, e.g. dubai,abu-dhabi,riyadh",
+        help=(
+            "Comma-separated keys. Naukrigulf: a Gulf country or city (uae, qatar, "
+            "dubai -> uae) or 'gulf'; GulfTalent: gulf; Bayt: dubai,riyadh,..."
+        ),
     )
     crawl.add_argument(
         "--industry",
         default="it",
-        help="Industry key (default: it). Use 'none' for all industries.",
+        help="Bayt category key (default: it; 'none' = all). Feed portals ignore it.",
     )
     crawl.add_argument("--max-pages", type=int, default=None)
 
-    sub.add_parser("serve", help="Start FastAPI server for the frontend")
+    sub.add_parser(
+        "crawl-all",
+        help="One full sweep: all portals x all cities x all industries (uncapped)",
+    )
+
+    sub.add_parser(
+        "serve",
+        help="Start the API (APP_ROLE=all also runs the crawler worker inside it)",
+    )
+    sub.add_parser(
+        "worker",
+        help="Run only the crawler worker + daily scheduler (APP_ROLE=worker)",
+    )
     sub.add_parser("init-db", help="Create database tables")
 
     meta = sub.add_parser("list-meta", help="List locations and industries")
@@ -68,13 +83,49 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {key:16} {ind.label} (ClusterInd={ind.cluster_ind})")
         return 0
 
+    if args.command == "crawl-all":
+        # Queue a full sweep for the running worker (works with Docker too).
+        from core.shared_state import enqueue, has_active_command
+
+        init_db()
+        if has_active_command():
+            print("A crawl is already queued or running.", file=sys.stderr)
+            return 1
+        cmd_id = enqueue("full_sweep", {"trigger": "cli"})
+        print(f"Full sweep queued (command #{cmd_id}); the crawler worker will run it.")
+        return 0
+
     if args.command == "serve":
+        # Multiple API workers only when the crawler runs in its own process;
+        # in role "all" each worker process would embed a crawler.
+        workers = max(1, settings.api_workers) if settings.role == "api" else 1
         uvicorn.run(
             "api.app:app",
             host=settings.api_host,
             port=settings.api_port,
             reload=False,
+            workers=workers,
+            proxy_headers=True,
+            forwarded_allow_ips="*",
+            timeout_keep_alive=30,
         )
+        return 0
+
+    if args.command == "worker":
+        import signal
+
+        from core.worker import CrawlWorker
+
+        init_db()
+        w = CrawlWorker()
+
+        def _graceful(*_: object) -> None:
+            print("Stopping worker (cancelling current crawl cleanly)…", file=sys.stderr)
+            w.stop()
+
+        signal.signal(signal.SIGINT, _graceful)
+        signal.signal(signal.SIGTERM, _graceful)
+        w.run_forever()
         return 0
 
     if args.command == "crawl":

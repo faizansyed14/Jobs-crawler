@@ -1,15 +1,28 @@
+"""Streaming job exports (xlsx / csv) - built for lakhs of rows.
+
+- Rows come from a server-side cursor in batches, never all in memory.
+- xlsx uses openpyxl write-only mode (constant memory); one sheet per crawl
+  city, rolling over to "City (2)" past Excel's 1,048,576-row sheet limit.
+- Text is sanitized: control characters that make Excel files invalid are
+  stripped, and values starting with = + - @ cannot run as formulas.
+"""
 from __future__ import annotations
 
+import csv
+import io
 import re
-from collections import defaultdict
-from datetime import datetime
-from io import BytesIO
-from typing import Iterable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
-from openpyxl.utils import get_column_letter
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.styles import Font
+from sqlalchemy import desc, func, select
 
+from core.gulf import GULF_COUNTRIES
+from database.db import get_engine
+from database.filters import JobFilters
 from database.models import Job
 
 HEADERS = (
@@ -23,78 +36,214 @@ HEADERS = (
     "Search Location",
     "Industry",
     "Portal",
+    "Country",
+    "Category",
+)
+_WIDTHS = (36, 28, 28, 18, 20, 48, 16, 16, 12, 12, 14, 10)
+_BAD_SHEET_CHARS = re.compile(r"[\\/*?:\[\]]+")
+# XML 1.0 forbids these; openpyxl raises IllegalCharacterError on them.
+_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORMULA_START = ("=", "+", "-", "@")
+EXCEL_MAX_DATA_ROWS = 1_048_575  # + 1 header row
+_BATCH = 5000
+
+_COLUMNS = (
+    Job.title,
+    Job.company_name,
+    Job.location,
+    Job.salary,
+    Job.posted_at,
+    Job.url,
+    Job.job_id,
+    Job.search_location,
+    Job.industry,
+    Job.source_portal,
+    Job.country,
+    Job.sector,
 )
 
-_WIDTHS = (36, 28, 28, 18, 20, 48, 16, 16, 12, 12)
-_BAD_SHEET_CHARS = re.compile(r'[\\/*?:\[\]]+')
+
+# ── query ───────────────────────────────────────────────────────────────────
+
+def count_rows(filters: JobFilters) -> int:
+    stmt = select(func.count()).select_from(Job).where(*filters.clauses())
+    with get_engine().connect() as conn:
+        return int(conn.execute(stmt).scalar() or 0)
+
+
+def iter_rows(filters: JobFilters) -> Iterator[tuple[Any, ...]]:
+    """Yield rows ordered by sheet (city) then newest first, via a server-side cursor."""
+    sheet_key = func.coalesce(Job.search_location, Job.location, "Unknown")
+    stmt = (
+        select(*_COLUMNS)
+        .where(*filters.clauses())
+        .order_by(sheet_key, desc(Job.posted_at))
+    )
+    with get_engine().connect() as conn:
+        result = conn.execution_options(stream_results=True, max_row_buffer=_BATCH).execute(stmt)
+        for batch in result.partitions(_BATCH):
+            yield from batch
+
+
+# ── cell helpers ────────────────────────────────────────────────────────────
+
+_COUNTRY_COL, _SECTOR_COL = 10, 11
+_SECTOR_LABELS = {"ict": "ICT", "non_ict": "Non-ICT"}
+
+
+def _display(i: int, value: Any) -> Any:
+    """Readable labels for the stored keys (uae → UAE, non_ict → Non-ICT)."""
+    if i == _COUNTRY_COL and value in GULF_COUNTRIES:
+        return GULF_COUNTRIES[value].label
+    if i == _SECTOR_COL:
+        return _SECTOR_LABELS.get(value, value)
+    return value
+
+
+def _clean(value: Any) -> str:
+    if value is None:
+        return ""
+    text = _ILLEGAL_XML.sub("", str(value))
+    return text[:32_000]  # Excel cell limit is 32,767 chars
+
+
+def _posted(value: Any) -> Any:
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value  # real Excel date → sortable/filterable
+    return _clean(value)
 
 
 def _sheet_name(raw: str, used: set[str]) -> str:
     """Excel sheet title: max 31 chars, no illegal characters, unique."""
-    base = _BAD_SHEET_CHARS.sub("-", (raw or "Unknown").strip()) or "Unknown"
+    base = _BAD_SHEET_CHARS.sub("-", _clean(raw).strip() or "Unknown") or "Unknown"
     base = base[:31]
-    name = base
-    n = 2
+    name, n = base, 2
     while name.lower() in used:
-        suffix = f"_{n}"
+        suffix = f" ({n})"
         name = f"{base[: 31 - len(suffix)]}{suffix}"
         n += 1
     used.add(name.lower())
     return name
 
 
-def _job_row(job: Job) -> list[str]:
-    posted = job.posted_at
-    if isinstance(posted, datetime):
-        posted_str = posted.strftime("%Y-%m-%d %H:%M:%S")
-    else:
-        posted_str = str(posted or "")
-    return [
-        job.title or "",
-        job.company_name or "",
-        job.location or "",
-        job.salary or "",
-        posted_str,
-        job.url or "",
-        job.job_id or "",
-        job.search_location or "",
-        job.industry or "",
-        job.source_portal or "",
-    ]
+# ── xlsx ────────────────────────────────────────────────────────────────────
+
+def write_xlsx(
+    rows: Iterable[tuple[Any, ...]],
+    path: Path,
+    *,
+    on_progress: Callable[[int], None] | None = None,
+) -> int:
+    wb = Workbook(write_only=True)
+    used: set[str] = set()
+    bold = Font(bold=True)
+    ws = None
+    current_key: str | None = None
+    rows_in_sheet = 0
+    written = 0
+
+    def new_sheet(key: str):
+        sheet = wb.create_sheet(_sheet_name(key, used))
+        for idx, width in enumerate(_WIDTHS):
+            sheet.column_dimensions[chr(ord("A") + idx)].width = width
+        sheet.freeze_panes = "A2"
+        header = []
+        for h in HEADERS:
+            c = WriteOnlyCell(sheet, value=h)
+            c.font = bold
+            header.append(c)
+        sheet.append(header)
+        return sheet
+
+    for row in rows:
+        key = (row[7] or row[2] or "Unknown").strip() or "Unknown"
+        if ws is None or key != current_key or rows_in_sheet >= EXCEL_MAX_DATA_ROWS:
+            ws = new_sheet(key)
+            current_key = key
+            rows_in_sheet = 0
+        out: list[Any] = []
+        for i, v in enumerate(row):
+            if i == 4:
+                out.append(_posted(v))
+                continue
+            text = _clean(_display(i, v))
+            if text.startswith("="):
+                cell = WriteOnlyCell(ws, value=text)
+                cell.data_type = "s"  # plain text, never a formula
+                out.append(cell)
+            else:
+                out.append(text)
+        ws.append(out)
+        rows_in_sheet += 1
+        written += 1
+        if on_progress and written % _BATCH == 0:
+            on_progress(written)
+
+    if ws is None:
+        new_sheet("Empty")
+    wb.save(str(path))
+    if on_progress:
+        on_progress(written)
+    return written
 
 
-def _style_sheet(ws) -> None:
-    ws.append(list(HEADERS))
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(vertical="center")
-    for idx, width in enumerate(_WIDTHS, start=1):
-        ws.column_dimensions[get_column_letter(idx)].width = width
+# ── csv ─────────────────────────────────────────────────────────────────────
+
+def _csv_safe(value: Any) -> str:
+    text = _clean(value)
+    if text.startswith(_FORMULA_START):
+        return "'" + text  # CSV-injection guard when opened in Excel
+    return text
 
 
-def jobs_to_xlsx(jobs: Iterable[Job]) -> bytes:
-    """One workbook; one sheet per search_location (crawl city)."""
-    grouped: dict[str, list[Job]] = defaultdict(list)
-    for job in jobs:
-        key = (job.search_location or job.location or "Unknown").strip() or "Unknown"
-        grouped[key].append(job)
+def _csv_row(row: tuple[Any, ...]) -> list[str]:
+    out = []
+    for i, v in enumerate(row):
+        if i == 4 and isinstance(v, datetime):
+            out.append(_posted(v).strftime("%Y-%m-%d %H:%M:%S"))
+        else:
+            out.append(_csv_safe(_display(i, v)))
+    return out
 
-    wb = Workbook()
-    # Remove default sheet; create named sheets
-    default = wb.active
-    wb.remove(default)
 
-    used_names: set[str] = set()
-    if not grouped:
-        ws = wb.create_sheet(_sheet_name("Empty", used_names))
-        _style_sheet(ws)
-    else:
-        for loc_key in sorted(grouped.keys(), key=lambda s: s.lower()):
-            ws = wb.create_sheet(_sheet_name(loc_key, used_names))
-            _style_sheet(ws)
-            for job in grouped[loc_key]:
-                ws.append(_job_row(job))
+def write_csv(
+    rows: Iterable[tuple[Any, ...]],
+    path: Path,
+    *,
+    on_progress: Callable[[int], None] | None = None,
+) -> int:
+    written = 0
+    # utf-8-sig: Excel opens Arabic / accented text correctly
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(HEADERS)
+        for row in rows:
+            w.writerow(_csv_row(row))
+            written += 1
+            if on_progress and written % _BATCH == 0:
+                on_progress(written)
+    if on_progress:
+        on_progress(written)
+    return written
 
-    buf = BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+
+def stream_csv(rows: Iterable[tuple[Any, ...]]) -> Iterator[bytes]:
+    """Chunked CSV for a direct StreamingResponse."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(HEADERS)
+    yield ("﻿" + buf.getvalue()).encode("utf-8")
+    buf.seek(0)
+    buf.truncate()
+    n = 0
+    for row in rows:
+        w.writerow(_csv_row(row))
+        n += 1
+        if n % 1000 == 0:
+            yield buf.getvalue().encode("utf-8")
+            buf.seek(0)
+            buf.truncate()
+    if buf.tell():
+        yield buf.getvalue().encode("utf-8")

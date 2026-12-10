@@ -1,76 +1,75 @@
-Job Scraper — start commands
-====================================
+Gulf Jobs: Docker commands
+==========================
 
-Yes — these work:
-
-  Frontend:  npm run dev
-  Backend:   python main.py serve
-
-(Do NOT run bare `uvicorn ...` if your venv was created under an old folder
-path — console stubs can keep the old path and fail with "Fatal error in
-launcher". Prefer `python main.py serve` or `python -m uvicorn ...`, which
-go through python.exe and skip broken stubs. Recreate `.venv` — see
-"First-time only" below — to fix it for good.)
+Run every command from the project folder (the one with docker-compose.yml).
+On the Ubuntu server, put "sudo" in front of every "docker" command.
+start.sh and stop.sh never delete data: the database lives in a Docker volume.
 
 
---------------------------------------------------
-Terminal 1 — BACKEND
---------------------------------------------------
+START
+-----
 
-cd backend
-# Windows:   .\.venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-python main.py serve
+Server (Ubuntu, after the one-time setup in DEPLOY.md):
+  ./start.sh                  build if needed, start everything, wait until healthy
+  ./start.sh --no-build       start without rebuilding (faster, no code changes)
 
-# OR equivalent (also works, avoids a broken uvicorn.exe launcher):
-# python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+Windows laptop (Git Bash, Docker Desktop running):
+  WEB_BIND_IP=127.0.0.1 WEB_PORT=8443 CORS_ORIGINS=https://127.0.0.1:8443 ./start.sh
 
-→ http://127.0.0.1:8000
-
-
---------------------------------------------------
-Terminal 2 — FRONTEND
---------------------------------------------------
-
-cd frontend
-npm run dev
-
-→ http://127.0.0.1:5173
-
-(Vite proxies /api → backend :8000)
+Then open:
+  Server:  https://<WEB_BIND_IP from .env>
+  Laptop:  https://127.0.0.1:8443
+Sign in with UI_USERNAME / UI_PASSWORD from .env.
 
 
---------------------------------------------------
-First-time only (also fixes a broken uvicorn launcher)
---------------------------------------------------
+STOP
+----
 
-# Backend
-cd backend
-# Windows:   rmdir /s /q .venv
-# macOS/Linux: rm -rf .venv
-python -m venv .venv
-# Windows:   .\.venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-python -m pip install -r requirements.txt
-# Windows:   copy .env.example .env
-# macOS/Linux: cp .env.example .env
-python main.py init-db
-
-# Frontend
-cd frontend
-npm install
+  ./stop.sh                   stop everything (data is kept)
 
 
---------------------------------------------------
-Optional CLI crawl
---------------------------------------------------
+RESTART
+-------
 
-cd backend
-# activate .venv first (see above)
-python main.py crawl --portal naukrigulf --locations dubai --industry it --max-pages 2
-python main.py crawl --portal gulftalent --locations dubai --industry it --max-pages 2
-python main.py crawl --portal bayt --locations dubai --industry it --max-pages 1
+  docker compose restart                 restart all services
+  docker compose restart worker          restart only the crawler
+  docker compose restart api             restart only the API
+  ./start.sh                             after changing code or .env (rebuilds)
 
-# GulfTalent: industry "it" = IT / Software (merged; crawls software category pages).
-# Bayt note: Cloudflare often blocks curl — Chrome (nodriver) window may open.
-# Keep pacing slow; first run may need a manual CF checkbox if challenged.
+
+STATUS
+------
+
+  docker compose ps                      every service should be "Up";
+                                         api and db should say "(healthy)"
+
+
+LOGS
+----
+
+  docker compose logs -f worker          follow the crawler live (Ctrl+C to stop watching)
+  docker compose logs -f api             follow the API
+  docker compose logs -f web             follow nginx (page loads, sign-in attempts)
+  docker compose logs -f                 follow everything
+  docker compose logs --tail 100 worker  last 100 lines only, then exit
+  docker compose logs --since 1h worker  only the last hour
+
+
+CRAWLS
+------
+
+  docker compose exec worker python main.py crawl-all     queue one full sweep now
+  (Or in the UI: Operations > New full crawl.)
+
+
+DATABASE BACKUP / RESTORE
+-------------------------
+
+  docker compose exec db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > backup.sql
+  docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"' < backup.sql
+
+
+NEVER RUN
+---------
+
+  docker compose down -v      the "-v" DELETES the database and all collected jobs

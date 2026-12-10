@@ -1,0 +1,4 @@
+# Browser fallbacks for CAPTCHA / Cloudflare pages (worker only)
+nodriver>=0.39
+seleniumbase>=4.30.0
+camoufox>=0.4.0

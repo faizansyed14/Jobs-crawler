@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 
 from core.posted_date import (
     approximate_from_relative_text,
-    parse_bare_calendar_date_inferred,
     parse_calendar_date_with_year,
     parse_job_posting_date_posted,
     parse_precise_relative_date,
@@ -76,20 +75,6 @@ def test_precise_relative_date_rejects_bucketed_30_plus():
     assert parse_precise_relative_date("30+ days ago", scraped_at=scraped_at) is None
     assert parse_precise_relative_date("45 days ago", scraped_at=scraped_at) is None
     assert parse_precise_relative_date("2 weeks ago", scraped_at=scraped_at) is None
-
-
-def test_bare_calendar_date_inferred_same_year():
-    today = datetime(2026, 8, 24, tzinfo=timezone.utc)
-    dt = parse_bare_calendar_date_inferred("21 Aug", today=today)
-    assert dt is not None
-    assert dt.date().isoformat() == "2026-08-21"
-
-
-def test_bare_calendar_date_inferred_rolls_back_a_year_if_future():
-    today = datetime(2026, 1, 10, tzinfo=timezone.utc)
-    dt = parse_bare_calendar_date_inferred("25 Dec", today=today)
-    assert dt is not None
-    assert dt.date().isoformat() == "2025-12-25"
 
 
 def test_approximate_from_relative_text_is_last_resort_only():

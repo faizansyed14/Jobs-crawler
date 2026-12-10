@@ -169,11 +169,13 @@ export function AutoCrawlModal({
       <div className="modal-card modal-card-wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h2>Auto Crawl — distributed sweep</h2>
+            <h2>New full crawl</h2>
             <p>
-              Portals are interleaved (Naukri → GulfTalent → Bayt → …) so no
-              single site gets the full load. Each step is one city + one
-              industry on one portal.
+              Portals take turns (Naukrigulf, GulfTalent, Bayt, and so on) so no
+              single site gets the full load. Naukrigulf and GulfTalent are read
+              through their JSON feeds (one step per Gulf country / one Gulf
+              feed, every category); Bayt goes one city + one industry per step.
+              Industry choices apply to Bayt only.
             </p>
           </div>
           <button type="button" className="btn ghost icon" onClick={onClose} aria-label="Close">
@@ -230,7 +232,7 @@ export function AutoCrawlModal({
               <span className="switch-track">
                 <span className="switch-thumb" />
               </span>
-              <span>Uncapped — stop automatically (2 empty pages in a row)</span>
+              <span>No page limit: each feed stops at its end or once it reaches jobs already stored</span>
             </label>
             {!uncapped && (
               <label className="field inline">
@@ -304,8 +306,9 @@ export function AutoCrawlModal({
             )}
             {allIndustries && (
               <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
-                Each portal crawls every industry filter it exposes
-                {loadingMeta ? " · loading…" : ""}.
+                Bayt crawls every industry filter it exposes; the feeds always
+                return every category
+                {loadingMeta ? " (loading...)" : ""}.
               </p>
             )}
           </div>
@@ -377,16 +380,12 @@ export function AutoCrawlModal({
             }
           >
             {running
-              ? "Crawl in progress…"
-              : `Start · ${selectedPortals.length} ${
+              ? "Crawl in progress..."
+              : `Start crawl (${selectedPortals.length} ${
                   selectedPortals.length === 1 ? "portal" : "portals"
-                } · ${selectedCities.length} ${
-                  selectedCities.length === 1 ? "city" : "cities"
-                } · ${
-                  allIndustries
-                    ? "all industries"
-                    : `${selectedIndustries.length} industries`
-                }`}
+                }, ${selectedCities.length} ${
+                  selectedCities.length === 1 ? "location" : "locations"
+                })`}
           </button>
         </div>
       </div>

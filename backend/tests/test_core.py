@@ -5,13 +5,18 @@ from core.date_parser import parse_unix_timestamp
 from extractors.naukrigulf import NaukrigulfExtractor, _as_bool
 
 
-def test_locations_and_it_industry():
+def test_naukrigulf_feeds_are_gulf_countries():
+    from config.portals import feed_locations
+
     cfg = get_portal_config("naukrigulf")
-    locs = cfg.resolve_locations(["dubai", "abu-dhabi", "riyadh", "qatar", "kuwait"])
-    assert [l.key for l in locs] == ["dubai", "abu-dhabi", "riyadh", "qatar", "kuwait"]
-    it = cfg.resolve_industry("it")
-    assert it is not None
-    assert it.cluster_ind == "25"
+    assert list(cfg.locations) == ["uae", "saudi-arabia", "qatar", "kuwait", "bahrain", "oman"]
+    assert list(cfg.industries) == ["all"]
+    # cities map to their country feed; "gulf" / nothing = all six
+    assert feed_locations("naukrigulf", ["dubai", "sharjah", "riyadh"]) == ["uae", "saudi-arabia"]
+    assert feed_locations("naukrigulf", ["gulf"]) == list(cfg.locations)
+    assert feed_locations("naukrigulf", ["cairo"]) == []
+    assert feed_locations("gulftalent", ["dubai"]) == ["gulf"]
+    assert feed_locations("bayt", ["dubai", "uae"]) == ["dubai"]
 
 
 def test_parse_unix():
@@ -30,21 +35,21 @@ def test_normalize_job_shape():
 
     ext = NaukrigulfExtractor.__new__(NaukrigulfExtractor)
     ext.config = NaukrigulfConfig()
-    loc = ext.config.locations["dubai"]
+    country = ext.config.locations["uae"]
     job = NaukrigulfExtractor._normalize(
         ext,
         {
             "jobId": "210826000735",
             "designation": "Technical Business Analyst",
             "jdURL": "technical-business-analyst-jobs-in-dubai",
+            "location": "Dubai - United Arab Emirates (UAE)",
             "latestPostedDate": "1787307475",
             "company": {"id": "277626", "name": "Finclutech Ltd FZCO"},
             "compensation": {"MinCtc": "$15,001", "MaxCtc": "$30,000", "IsCtcHidden": "false"},
             "isPremium": "false",
             "isSponsoredJob": False,
         },
-        location=loc,
-        industry="IT",
+        country=country,
     )
     assert job is not None
     assert job.title == "Technical Business Analyst"
@@ -52,3 +57,17 @@ def test_normalize_job_shape():
     assert job.url.startswith("https://www.naukrigulf.com/")
     assert job.salary == "$15,001 - $30,000"
     assert job.search_location == "dubai"
+    assert job.country == "uae"
+    assert job.segment == "uae"
+
+
+def test_normalize_drops_non_gulf_jobs():
+    from config.portals import NaukrigulfConfig
+
+    ext = NaukrigulfExtractor.__new__(NaukrigulfExtractor)
+    ext.config = NaukrigulfConfig()
+    row = {
+        "jobId": "1", "designation": "Chef", "latestPostedDate": "1787307475",
+        "location": "Cairo - Egypt", "company": {"name": "X"},
+    }
+    assert ext._normalize(row, country=ext.config.locations["uae"]) is None

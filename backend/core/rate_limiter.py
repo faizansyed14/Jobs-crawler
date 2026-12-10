@@ -53,7 +53,7 @@ class AdaptiveRateLimiter:
 
     def on_rate_limit(self) -> None:
         self.delay = min(self.max_delay, self.delay * 2)
-        logger.warning("Rate limited — delay now %.1fs", self.delay)
+        logger.warning("Rate limited: delay now %.1fs", self.delay)
 
     def wait(
         self,
@@ -81,7 +81,7 @@ class AdaptiveRateLimiter:
         reason: str = "after page inserts",
         on_tick: Callable[[float, float], None] | None = None,
     ) -> float:
-        """Random pause between listing pages — starts after DB upserts finish.
+        """Random pause between listing pages - starts after DB upserts finish.
 
         The extractor yields every job from page N first; the orchestrator
         upserts synchronously before the generator resumes, so calling this
@@ -107,7 +107,7 @@ class AdaptiveRateLimiter:
         *,
         on_tick: Callable[[float, float], None] | None = None,
     ) -> float:
-        """Fixed pause after session warmup — no jitter."""
+        """Fixed pause after session warmup - no jitter."""
         sleep_for = float(self.warmup_delay)
         logger.info("Warmup pause %.1fs", sleep_for)
         remaining = sleep_for

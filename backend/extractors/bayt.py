@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import urljoin
 
-from config.portals import BaytConfig, IndustryDef, LocationDef
+from config.portals import BaytConfig, LocationDef
 from config.settings import get_settings
-from core import live_status
+from core import gulf, live_status
 from core.date_parser import parse_unix_timestamp
 from core.posted_date import (
     approximate_from_relative_text,
@@ -17,7 +17,7 @@ from core.posted_date import (
 )
 from core.rate_limiter import AdaptiveRateLimiter
 from core.robots import RobotsGuard
-from extractors.base import BaseExtractor, CrawlCancelled, JobListing
+from extractors.base import BaseExtractor, CrawlCancelled, JobListing, PortalBlocked
 from extractors.bayt_client import BaytClient
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ def _pick(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
 
 
 class BaytExtractor(BaseExtractor):
-    """Bayt extractor — browser-first due to Cloudflare on listing pages."""
+    """Bayt extractor - browser-first due to Cloudflare on listing pages."""
 
     portal_name = "bayt"
 
@@ -51,7 +51,7 @@ class BaytExtractor(BaseExtractor):
         selected = self.config.resolve_industry_keys(
             industry=industry, industries=industries
         )
-        # Bayt splits "tech" into many disjoint SEO categories — selecting
+        # Bayt splits "tech" into many disjoint SEO categories - selecting
         # "it" expands to the full tech set; other keys kept as-is, de-duped.
         _IT_CATEGORY_KEYS = [
             "it",
@@ -84,7 +84,7 @@ class BaytExtractor(BaseExtractor):
         self.max_pages = max_pages or self.settings.uncapped_max_pages
         self.max_pages_display: int | None = None if self.uncapped else self.max_pages
         self.api = BaytClient(self.config)
-        # Bayt is Cloudflare-protected — curl gets 403'd on every page at
+        # Bayt is Cloudflare-protected - curl gets 403'd on every page at
         # zero delay, forcing a much slower headed-Chrome fallback instead.
         # Keep a small fixed pace here regardless of the global (instant)
         # settings used by the other portals.
@@ -135,7 +135,7 @@ class BaytExtractor(BaseExtractor):
             return f"{location.label} ({_category_label(category_key)})"
 
         why_delay = (
-            "Intentional polite delay — Bayt is Cloudflare-protected; slow pacing "
+            "Intentional polite delay: Bayt is Cloudflare-protected; slow pacing "
             "reduces challenge / block risk."
         )
 
@@ -150,7 +150,7 @@ class BaytExtractor(BaseExtractor):
             _check_cancel()
             live_status.update_progress(
                 phase="waiting",
-                message=f"{label} — {remaining:.0f}s left of {total:.0f}s",
+                message=f"{label}: {remaining:.0f}s left of {total:.0f}s",
                 why=why_delay,
                 delay_seconds=round(total, 1),
                 delay_remaining=round(remaining, 1),
@@ -164,7 +164,7 @@ class BaytExtractor(BaseExtractor):
                 return
             label = (
                 f"Page gap after inserts · page {page} · {loc_label} "
-                f"({self.settings.page_delay_min_seconds:.0f}–"
+                f"({self.settings.page_delay_min_seconds:.0f}-"
                 f"{self.settings.page_delay_max_seconds:.0f}s random)"
             )
             live_status.update_progress(
@@ -286,13 +286,15 @@ class BaytExtractor(BaseExtractor):
                         self.last_extraction_method = getattr(
                             self.api, "last_method", "browser"
                         )
+                    except PortalBlocked:
+                        raise  # portal refusing us - orchestrator stops it, no retry
                     except Exception as exc:  # noqa: BLE001
                         consecutive_failures += 1
                         total_failures += 1
                         logger.exception("Bayt page fetch failed: %s", exc)
                         live_status.update_progress(
                             phase="retry",
-                            message=f"Page {page} failed ({consecutive_failures}x) — backing off",
+                            message=f"Page {page} failed ({consecutive_failures}x): backing off",
                             why="Backoff after CF/block or browser failure.",
                             log=f"Fetch failed page {page}: {exc}",
                         )
@@ -339,12 +341,12 @@ class BaytExtractor(BaseExtractor):
                                     f"No more Bayt results for {loc_label} after "
                                     f"{empty_streak} empty page(s) in a row"
                                 ),
-                                log=f"Stopping {loc_label} — {empty_streak} consecutive empty pages",
+                                log=f"Stopping {loc_label}: {empty_streak} consecutive empty pages",
                             )
                             break
                         live_status.update_progress(
                             message=(
-                                f"Empty listing for {loc_label} — "
+                                f"Empty listing for {loc_label}: "
                                 "trying one more page before giving up"
                             ),
                             log=f"Empty page {page} for {location.key} (streak {empty_streak})",
@@ -372,8 +374,13 @@ class BaytExtractor(BaseExtractor):
                             self._seen_job_ids.add(raw_id)
                         self.jobs_seen += 1
                         yield listing
+                        if self.skip_segment_requested:
+                            break  # duplicate auto-stop → next category
 
-                    # Stop when Bayt has no more results — max_pages is a ceiling only.
+                    if self.consume_skip_segment():
+                        break
+
+                    # Stop when Bayt has no more results - max_pages is a ceiling only.
                     if total is not None and total > 0 and len(rows) >= total and page == 1:
                         live_status.update_progress(
                             message=(
@@ -399,7 +406,7 @@ class BaytExtractor(BaseExtractor):
                     elif len(rows) < 15 and page > 1:
                         # No total shown; short page after page 1 ≈ last page
                         live_status.update_progress(
-                            message=f"Short page — finished {loc_label}",
+                            message=f"Short page: finished {loc_label}",
                             log=f"Short page {page} ({len(rows)} rows)",
                         )
                         break
@@ -423,10 +430,10 @@ class BaytExtractor(BaseExtractor):
         link: str,
         job_id: str,
     ) -> datetime:
-        """Exact date — Bayt's listing card already has it, no fetch needed.
+        """Exact date - Bayt's listing card already has it, no fetch needed.
 
         Every job card carries `data-automation-jobactivedate="<unix epoch>"`
-        — an exact timestamp straight from Bayt's own listing HTML, so no
+        - an exact timestamp straight from Bayt's own listing HTML, so no
         request beyond the listing page itself is required for the normal
         case. The relative-text parsing and detail-page fetch below only
         exist as a safety net if that attribute is ever missing/unparseable.
@@ -460,6 +467,8 @@ class BaytExtractor(BaseExtractor):
                         )
                         return exact
                     last_exc = RuntimeError("job page had no recognizable posted date")
+                except PortalBlocked:
+                    raise  # portal refusing us - orchestrator stops it, no retry
                 except Exception as exc:  # noqa: BLE001
                     last_exc = exc
                 logger.warning(
@@ -472,7 +481,7 @@ class BaytExtractor(BaseExtractor):
         approx = approximate_from_relative_text(str(posted_text or ""))
         if approx:
             logger.warning(
-                "Bayt job %s — job page date unavailable, using approximate "
+                "Bayt job %s: job page date unavailable, using approximate "
                 "date from listing text %r (%s)",
                 job_id,
                 posted_text,
@@ -481,7 +490,7 @@ class BaytExtractor(BaseExtractor):
             return approx
 
         logger.warning(
-            "Bayt job %s — no exact or approximate date found anywhere; "
+            "Bayt job %s: no exact or approximate date found anywhere; "
             "keeping job with scrape time as last resort (not skipped)",
             job_id,
         )
@@ -531,7 +540,9 @@ class BaytExtractor(BaseExtractor):
             posted_at=posted_at,
             search_location=location.key,
             industry=industry,
-            is_promoted=False,
+            country=gulf.search_location_country(location.key),
+            is_promoted=bool(_pick(data, "promoted", default=False)),
+            segment=f"{location.key}|{industry or ''}",
         )
 
     def close(self) -> None:

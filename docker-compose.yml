@@ -1,0 +1,208 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Job Scraper — hardened stack (Postgres + API + crawler worker + web UI)
+#
+# Full server setup (firewall, TLS, login): see DEPLOY.md. Short version:
+#   cp .env.docker.example .env && chmod 600 .env     # then edit it
+#   ./deploy/make-cert.sh                             # TLS certificate
+#   (UI login = UI_USERNAME / UI_PASSWORD in .env — the only login)
+#   sudo ./deploy/firewall/install.sh                 # Docker-aware firewall
+#   docker compose up -d --build
+#   → https://<WEB_BIND_IP>:<WEB_PORT>
+#
+# EVERYDAY COMMANDS
+#   docker compose ps                     status + health of each service
+#   docker compose logs -f worker         watch the crawler live
+#   docker compose logs -f api            API logs
+#   docker compose restart worker         restart only the crawler
+#   docker compose down                   stop (data is kept in volumes)
+#   docker compose up -d --build          update after pulling new code
+#   docker compose exec worker python main.py crawl-all   queue a full sweep now
+#
+# BACKUP / RESTORE THE DATABASE
+#   docker compose exec db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > backup.sql
+#   docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"' < backup.sql
+#
+# SECURITY LAYOUT
+#   - Only ONE port is published: the web UI (HTTPS + login), bound to a single
+#     host IP (WEB_BIND_IP). Postgres and the API are never published.
+#   - Docker bypasses UFW for published ports → deploy/firewall/install.sh adds
+#     DOCKER-USER rules: only ALLOWED_SUBNET may reach the UI, and containers
+#     may not open connections into your LAN (only the internet, for crawling).
+#   - "backend" network is internal: db + api have no internet / LAN access.
+#   - Containers run as non-root, all Linux capabilities dropped, no privilege
+#     escalation, memory/CPU capped, logs rotated.
+#   - Never run `docker compose down -v` unless you want to DELETE all data.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: job-scraper
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  SCHEDULE_TIMEZONE: ${SCHEDULE_TIMEZONE:-}
+  SCHEDULE_CATCHUP_HOURS: ${SCHEDULE_CATCHUP_HOURS:-6}
+  CORS_ORIGINS: ${CORS_ORIGINS:-https://localhost}
+  EXPORT_DIR: /app/exports
+  COOKIE_DIR: /app/cookies
+  BROWSER_PROFILE_DIR: /app/browser_profiles
+  # Crawl pacing (keep polite — lower delays = more CAPTCHAs/blocks)
+  PAGE_DELAY_MIN_SECONDS: ${PAGE_DELAY_MIN_SECONDS:-6}
+  PAGE_DELAY_MAX_SECONDS: ${PAGE_DELAY_MAX_SECONDS:-12}
+  PORTAL_FAILURE_THRESHOLD: ${PORTAL_FAILURE_THRESHOLD:-3}
+  PORTAL_COOLDOWN_MINUTES: ${PORTAL_COOLDOWN_MINUTES:-30}
+  PORTAL_MAX_TRIPS: ${PORTAL_MAX_TRIPS:-2}
+  UNIT_MAX_MINUTES: ${UNIT_MAX_MINUTES:-45}
+  PORTAL_BLOCK_HOURS: ${PORTAL_BLOCK_HOURS:-20}
+  BROWSER_FETCH_TIMEOUT_SECONDS: ${BROWSER_FETCH_TIMEOUT_SECONDS:-90}
+
+# Applied to every service
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+services:
+  db:
+    <<: *hardening
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (openssl rand -hex 32)}
+      POSTGRES_DB: ${POSTGRES_DB}
+      # scram-sha-256 password hashing for every connection
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=512MB
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - backend
+    shm_size: 1gb
+    mem_limit: 8g
+    cpus: 4
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    # NO "ports:" on purpose — Postgres is reachable only by api + worker.
+    # For pgAdmin use an SSH tunnel instead (see DEPLOY.md).
+
+  api:
+    <<: *hardening
+    build:
+      context: ./backend
+      target: api
+    environment:
+      <<: *backend-env
+      APP_ROLE: api
+      API_WORKERS: ${API_WORKERS:-4}
+      # The ONE login for the UI/API. Change in .env → ./start.sh (signs everyone out)
+      UI_USERNAME: ${UI_USERNAME:?set UI_USERNAME in .env}
+      UI_PASSWORD: ${UI_PASSWORD:?set UI_PASSWORD in .env}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
+      LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-5}
+      LOGIN_GLOBAL_MAX_FAILURES: ${LOGIN_GLOBAL_MAX_FAILURES:-30}
+      LOGIN_WINDOW_MINUTES: ${LOGIN_WINDOW_MINUTES:-15}
+    volumes:
+      - exports:/app/exports
+    networks:
+      - backend     # internal: no internet, no LAN
+      - frontend    # internal: only so nginx can reach it
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop: [ALL]
+    mem_limit: 4g
+    cpus: 4
+    depends_on:
+      db:
+        condition: service_healthy
+    # NO "ports:" — only nginx (web) talks to the API.
+
+  worker:
+    <<: *hardening
+    build:
+      context: ./backend
+      target: worker
+    init: true          # reaps Chrome child processes
+    shm_size: 1gb       # Chrome needs more than Docker's 64 MB default
+    stop_grace_period: 60s
+    environment:
+      <<: *backend-env
+      APP_ROLE: worker
+    volumes:
+      - cookies:/app/cookies
+      - browser_profiles:/app/browser_profiles
+    networks:
+      - backend     # database
+      - egress      # internet for crawling (LAN blocked by the firewall script)
+    cap_drop: [ALL]
+    mem_limit: 8g
+    cpus: 4
+    pids_limit: 2048
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    <<: *hardening
+    build:
+      context: ./frontend
+    ports:
+      # Bound to ONE host IP (never 0.0.0.0). HTTPS only.
+      - "${WEB_BIND_IP:?set WEB_BIND_IP in .env}:${WEB_PORT:-443}:8443"
+    volumes:
+      - ./deploy/certs:/etc/nginx/certs:ro
+    networks:
+      - edge        # published port lives here (internal networks can't publish)
+      - frontend    # internal link to the api
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      api:
+        condition: service_healthy   # nginx resolves "api" at start-up
+
+networks:
+  # db + api + worker. internal → no route to the internet or the LAN.
+  backend:
+    internal: true
+  # web ↔ api link. internal → api can never reach the internet or the LAN.
+  frontend:
+    internal: true
+  # web's published port. Fixed subnet so the firewall can stop web (which never
+  # needs to connect out) from opening any outbound connection.
+  edge:
+    ipam:
+      config:
+        - subnet: ${FRONTEND_SUBNET:-172.30.10.0/24}
+  # worker → internet. Fixed subnet so the firewall can block it from the LAN.
+  egress:
+    ipam:
+      config:
+        - subnet: ${EGRESS_SUBNET:-172.30.20.0/24}
+
+volumes:
+  pgdata:
+  exports:
+  cookies:
+  browser_profiles:

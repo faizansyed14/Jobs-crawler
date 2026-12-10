@@ -56,8 +56,9 @@ export function CrawlControls({
         ) / 10
       : null);
 
-  const portalLabel =
-    portals.find((p) => p.key === portal)?.label ?? portal;
+  const portalMeta = portals.find((p) => p.key === portal);
+  const portalLabel = portalMeta?.label ?? portal;
+  const isFeed = portalMeta?.mode === "api_feed";
 
   return (
     <section className="card">
@@ -65,7 +66,7 @@ export function CrawlControls({
         <div>
           <h2>Crawl job</h2>
           <p>
-            Pick a portal — filters and locations switch to match {portalLabel}.
+            Crawl one portal for the locations you pick.
           </p>
         </div>
       </div>
@@ -98,7 +99,7 @@ export function CrawlControls({
         </label>
 
         <label className="field">
-          <span>Max pages</span>
+          <span>{isFeed ? "Max requests per feed" : "Max pages"}</span>
           <input
             type="number"
             min={1}
@@ -141,11 +142,19 @@ export function CrawlControls({
         </div>
       </div>
 
-      {pacing && (
+      {isFeed && (
         <p className="hint">
-          Pace: ~{pacing.min_delay_seconds}–{pacing.max_delay_seconds}s between
-          pages · {pacing.location_gap_seconds}s between cities
-          {eta != null && <> · Est. ~{eta} min for this run</>}
+          {portalLabel} is read through its JSON feed: each request returns a large
+          batch of jobs from every category (ICT and non-ICT), which are tagged
+          automatically. Selecting a country reads that whole country.
+        </p>
+      )}
+
+      {pacing && !isFeed && (
+        <p className="hint">
+          Pace: {pacing.min_delay_seconds} to {pacing.max_delay_seconds} seconds between
+          pages, {pacing.location_gap_seconds} seconds between cities.
+          {eta != null && <> Estimated {eta} minutes for this run.</>}
         </p>
       )}
 
@@ -156,7 +165,7 @@ export function CrawlControls({
           disabled={running || !selectedLocations.length}
           onClick={onStart}
         >
-          {running ? "Crawl in progress…" : `Start ${portalLabel} crawl`}
+          {running ? "Crawl in progress..." : `Start ${portalLabel} crawl`}
         </button>
       </div>
     </section>
